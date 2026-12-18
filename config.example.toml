@@ -1,0 +1,40 @@
+# Optional configuration for wallpapers-drive.
+# Copy this file to ~/.config/wallpapers-drive/config.toml and edit as needed.
+# Every option can also be set with a WALLPAPERS_DRIVE_<OPTION> environment
+# variable (for example WALLPAPERS_DRIVE_LOCAL_DIR=/path/to/folder).
+
+# Local directory to scan and watch.
+local_dir = "~/Pictures/Wallpapers"
+
+# Name of the destination folder in Google Drive (matched case-insensitively;
+# created at the root of My Drive if it does not exist).
+drive_folder_name = "wallpapers"
+
+# Template used for uploaded file names. Placeholders:
+#   {index}  -> running number (supports format specs, e.g. {index:02d} -> 01)
+#   {suffix} -> original extension, lowercased (e.g. .png)
+filename_template = "{index:02d}-Wallpaper{suffix}"
+
+# Google OAuth client file and saved token.
+credentials_file = "~/.config/wallpapers-drive/credentials.json"
+token_file = "~/.config/wallpapers-drive/token.json"
+
+# File storing the resolved Google Drive folder ID.
+state_file = "~/.local/state/wallpapers-drive/state.json"
+
+# Files with these suffixes (or hidden files) are ignored.
+ignored_suffixes = [".part", ".crdownload", ".tmp", ".swp", ".temp"]
+
+# A file is considered fully written after `stable_checks` consecutive reads
+# with the same non-zero size, `stable_interval` seconds apart.
+stable_checks = 2
+stable_interval = 1.0
+stable_timeout = 120.0
+
+# Upload retries and exponential backoff base (sleep = retry_backoff ** attempt).
+max_retries = 3
+retry_backoff = 2.0
+
+# Google API OAuth scopes. Full Drive access is required to use folders that
+# were created manually in the Drive web interface.
+scopes = ["https://www.googleapis.com/auth/drive"]

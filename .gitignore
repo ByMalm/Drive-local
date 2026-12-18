@@ -1,0 +1,28 @@
+# Virtual environments and build artifacts
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local secrets and state (never commit these)
+credentials*.json
+client_secret*.json
+token*.json
+state.json
+.env
+config.toml
+*.tmp
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
