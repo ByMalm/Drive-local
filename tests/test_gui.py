@@ -540,7 +540,15 @@ def test_context_menus_and_clipboard_actions(tmp_path: Path, monkeypatch):
         source_index = window._model.index(str(source))
         window._select_local_index(source_index)
         menu = window._build_local_context_menu(source_index)
-        assert labels(menu) == ["Move to...", "Cut", "Copy", "Rename", "Delete"]
+        assert labels(menu) == [
+            "New folder",
+            "New file",
+            "Move to...",
+            "Cut",
+            "Copy",
+            "Rename",
+            "Delete",
+        ]
         trigger(menu, "Copy")
         assert window._clipboard is not None
         assert window._clipboard.source == "local"
@@ -551,7 +559,7 @@ def test_context_menus_and_clipboard_actions(tmp_path: Path, monkeypatch):
         from PySide6.QtCore import QModelIndex
 
         blank_menu = window._build_local_context_menu(QModelIndex())
-        assert labels(blank_menu) == ["Paste"]
+        assert labels(blank_menu) == ["New folder", "New file", "Paste"]
         trigger(blank_menu, "Paste")
         assert (local_dir / "source.txt").read_text() == "source"
 
@@ -560,6 +568,8 @@ def test_context_menus_and_clipboard_actions(tmp_path: Path, monkeypatch):
         target_index = window._model.index(str(target))
         menu = window._build_local_context_menu(target_index)
         assert labels(menu) == [
+            "New folder",
+            "New file",
             "Move to...",
             "Cut",
             "Copy",
@@ -716,6 +726,8 @@ def test_context_menus_and_clipboard_actions(tmp_path: Path, monkeypatch):
         window._select_drive_item(drive_a)
         drive_menu = window._build_drive_context_menu(drive_a)
         assert labels(drive_menu) == [
+            "New folder",
+            "New file",
             "Move to...",
             "Cut",
             "Copy",
@@ -727,7 +739,11 @@ def test_context_menus_and_clipboard_actions(tmp_path: Path, monkeypatch):
         assert window._clipboard.source == "drive"
         assert window._clipboard.is_copy
         assert window._clipboard.items[0]["file_id"] == "file-1"
-        assert labels(window._build_drive_context_menu(None)) == ["Paste"]
+        assert labels(window._build_drive_context_menu(None)) == [
+            "New folder",
+            "New file",
+            "Paste",
+        ]
 
         window._select_drive_item(projects)
         drive_menu = window._build_drive_context_menu(projects)
@@ -1165,6 +1181,551 @@ def test_places_drag_hover_shows_only_main_folders_and_drops_on_exact_folder(
         assert drop.accepted
         assert received == [("file-1", album.resolve())]
         assert (album / "remote.png").read_bytes() == b"remote"
+    finally:
+        window._shutdown()
+        app.processEvents()
+
+
+def test_online_mode_toggle_queues_changes_and_persists(tmp_path: Path, monkeypatch):
+    import time
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from wallpapers_drive.config import load_config
+    from wallpapers_drive.gui import MainWindow
+
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    config = load_config(
+        env={},
+        overrides={
+            "local_dir": local_dir,
+            "credentials_file": tmp_path / "credentials.json",
+            "token_file": tmp_path / "token.json",
+            "state_file": tmp_path / "state.json",
+            "database_file": tmp_path / "sync.db",
+            "connectivity_host": "127.0.0.1",
+            "connectivity_port": 1,
+            "connectivity_timeout": 0.05,
+            "connectivity_interval": 0.05,
+        },
+    )
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(config)
+    try:
+        assert window._online_mode_check.isChecked()
+        assert window.engine.online_mode is True
+        assert window._online_mode_check.text() == "Online mode"
+
+        window._online_mode_check.setChecked(False)
+        assert window.engine.online_mode is False
+        assert window.engine.status().online_mode is False
+        assert window.engine.status().online is False
+        assert window.engine.db.get_setting("online_mode") == "0"
+        assert "Offline mode (manual)" in window._online_label.text()
+        assert "Offline mode (manual)" in window._drive_status_label.text()
+
+        # Local changes are queued while online mode is disabled.
+        (local_dir / "queued.txt").write_text("saved for later")
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and window.engine.status().pending < 1:
+            time.sleep(0.02)
+        assert window.engine.status().pending >= 1
+
+        window._refresh_status()
+        assert window._last_queue_revision == window.engine.db.queue_revision()
+        assert window._queue_list.count() == window.engine.status().pending
+        queue_texts = [
+            window._queue_list.item(i).text()
+            for i in range(window._queue_list.count())
+        ]
+        assert any("queued.txt" in text for text in queue_texts)
+
+        # Toggling back updates both controls and the persistent setting.
+        window._online_mode_check.setChecked(True)
+        assert window.engine.online_mode is True
+        assert window.engine.db.get_setting("online_mode") == "1"
+        if window._tray_online_action is not None:
+            assert window._tray_online_action.isChecked()
+    finally:
+        window._shutdown()
+        app.processEvents()
+
+
+def test_context_menu_creates_drive_items_offline_and_replays_on_connect(
+    tmp_path: Path, monkeypatch
+):
+    import time
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+
+    from wallpapers_drive.config import load_config
+    from wallpapers_drive.database import DriveItemRecord
+    from wallpapers_drive.drive import FOLDER_MIME_TYPE
+    from wallpapers_drive.dnd import DRIVE_ID_ROLE
+    from wallpapers_drive.drive_queue import is_temp_drive_id
+    from wallpapers_drive.gui import MainWindow
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        lambda *args, **kwargs: None,
+    )
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    target_dir = local_dir / "Target"
+    target_dir.mkdir()
+    config = load_config(
+        env={},
+        overrides={
+            "local_dir": local_dir,
+            "credentials_file": tmp_path / "credentials.json",
+            "token_file": tmp_path / "token.json",
+            "state_file": tmp_path / "state.json",
+            "database_file": tmp_path / "sync.db",
+            "connectivity_host": "127.0.0.1",
+            "connectivity_port": 1,
+            "connectivity_timeout": 0.05,
+            "connectivity_interval": 0.05,
+        },
+    )
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(config)
+    try:
+        window.engine.db.replace_drive_inventory(
+            [
+                DriveItemRecord(
+                    "folder-1", "Projects", FOLDER_MIME_TYPE, "root-real"
+                ),
+                DriveItemRecord("file-1", "a.png", "image/png", "folder-1"),
+            ],
+            "root-real",
+            "token-1",
+            "2026-12-19T05:00:00Z",
+        )
+        window._refresh_status()
+
+        class FakeDriveService:
+            def __init__(self) -> None:
+                self.folders: list[tuple[str, str, str]] = []
+                self.files: list[tuple[str, str, str]] = []
+                self.renames: list[tuple[str, str]] = []
+                self._next = 0
+
+            def _id(self) -> str:
+                self._next += 1
+                return f"real-{self._next}"
+
+            def create_folder(self, name: str, parent_id: str) -> str:
+                folder_id = self._id()
+                self.folders.append((name, parent_id, folder_id))
+                return folder_id
+
+            def create_file(self, name: str, parent_id: str) -> str:
+                file_id = self._id()
+                self.files.append((name, parent_id, file_id))
+                return file_id
+
+            def rename(self, file_id: str, new_name: str) -> None:
+                self.renames.append((file_id, new_name))
+
+        fake = FakeDriveService()
+        window.drive_service = fake
+        window._online_mode_check.setChecked(False)
+
+        answers = iter(
+            [
+                "LocalFolder",
+                "LocalDoc.txt",
+                "DriveFolder",
+                "Inside.txt",
+                "RootDoc.txt",
+                "renamed.png",
+            ]
+        )
+        monkeypatch.setattr(
+            QInputDialog, "getText", lambda *args, **kwargs: (next(answers), True)
+        )
+
+        def labels(menu) -> list[str]:
+            return [action.text() for action in menu.actions() if action.text()]
+
+        def trigger(menu, label: str) -> None:
+            for action in menu.actions():
+                if action.text() == label:
+                    action.trigger()
+                    return
+            raise AssertionError(f"menu action not found: {label}")
+
+        def find_drive_node(name: str):
+            root = window._drive_tree.topLevelItem(0)
+
+            def visit(node):
+                if node.text(0) == name:
+                    return node
+                for index in range(node.childCount()):
+                    found = visit(node.child(index))
+                    if found is not None:
+                        return found
+                return None
+
+            return visit(root)
+
+        # Right-click on a local folder creates a folder and a file inside it.
+        window._tree.setCurrentIndex(window._model.index(str(target_dir)))
+        selection = window._tree.selectionModel()
+        selection.setCurrentIndex(
+            window._model.index(str(target_dir)),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        local_menu = window._build_local_context_menu(
+            window._model.index(str(target_dir))
+        )
+        assert labels(local_menu)[:2] == ["New folder", "New file"]
+        trigger(local_menu, "New folder")
+        trigger(local_menu, "New file")
+        assert (target_dir / "LocalFolder").is_dir()
+        assert (target_dir / "LocalDoc.txt").is_file()
+
+        # Right-click on a Drive folder creates items offline optimistically.
+        window._refresh_status()
+        projects = find_drive_node("Projects")
+        window._select_drive_item(projects)
+        drive_menu = window._build_drive_context_menu(projects)
+        assert labels(drive_menu)[:2] == ["New folder", "New file"]
+        trigger(drive_menu, "New folder")
+        window._refresh_status()
+        created_folder = find_drive_node("DriveFolder")
+        assert created_folder is not None
+        temp_folder_id = created_folder.data(0, DRIVE_ID_ROLE)
+        assert is_temp_drive_id(temp_folder_id)
+
+        window._select_drive_item(created_folder)
+        trigger(window._build_drive_context_menu(created_folder), "New file")
+        window._refresh_status()
+        inside = find_drive_node("Inside.txt")
+        assert inside is not None
+        temp_file_id = inside.data(0, DRIVE_ID_ROLE)
+        assert is_temp_drive_id(temp_file_id)
+
+        projects = find_drive_node("Projects")
+        assert projects is not None
+        window._select_drive_item(projects)
+        trigger(window._build_drive_context_menu(projects), "New file")
+        window._refresh_status()
+
+        file_item = find_drive_node("a.png")
+        window._select_drive_item(file_item)
+        trigger(window._build_drive_context_menu(file_item), "Rename")
+        window._refresh_status()
+
+        assert fake.folders == [] and fake.files == [] and fake.renames == []
+        assert window.engine.db.drive_pending_count() == 4
+        cached = {item.file_id: item for item in window.engine.db.list_drive_items()}
+        assert cached[temp_folder_id].name == "DriveFolder"
+        assert cached[temp_file_id].name == "Inside.txt"
+        assert cached[temp_file_id].parent_id == temp_folder_id
+        assert cached["file-1"].name == "renamed.png"
+
+        queue_texts = [
+            window._queue_list.item(i).text()
+            for i in range(window._queue_list.count())
+        ]
+        assert any("Drive: Create folder: DriveFolder" in text for text in queue_texts)
+        assert any("Drive: Create file: Inside.txt" in text for text in queue_texts)
+        assert any("Drive: Rename: a.png -> renamed.png" in text for text in queue_texts)
+
+        # Simulated reconnect replays queued Drive actions in order.
+        window.drive_queue.set_online(True)
+        deadline = time.monotonic() + 4.0
+        while (
+            time.monotonic() < deadline
+            and window.engine.db.drive_pending_count() > 0
+        ):
+            time.sleep(0.02)
+        assert window.engine.db.drive_pending_count() == 0
+
+        folder_id = fake.folders[0][2]
+        inside_id = fake.files[0][2]
+        root_doc_id = fake.files[1][2]
+        assert fake.folders == [("DriveFolder", "folder-1", folder_id)]
+        assert fake.files == [
+            ("Inside.txt", folder_id, inside_id),
+            ("RootDoc.txt", "folder-1", root_doc_id),
+        ]
+        assert fake.renames == [("file-1", "renamed.png")]
+
+        cached = {item.file_id: item for item in window.engine.db.list_drive_items()}
+        assert all(not is_temp_drive_id(item_id) for item_id in cached)
+        assert cached[folder_id].name == "DriveFolder"
+        assert cached[folder_id].parent_id == "folder-1"
+        assert cached[inside_id].name == "Inside.txt"
+        assert cached[inside_id].parent_id == folder_id
+        assert cached[root_doc_id].name == "RootDoc.txt"
+        assert cached[root_doc_id].parent_id == "folder-1"
+        assert cached["file-1"].name == "renamed.png"
+
+        window._refresh_status()
+        assert find_drive_node("DriveFolder") is not None
+        assert find_drive_node("Inside.txt") is not None
+        assert find_drive_node("renamed.png") is not None
+    finally:
+        window._shutdown()
+        app.processEvents()
+
+
+def test_cross_section_moves_queue_offline_and_replay_on_connect(
+    tmp_path: Path, monkeypatch
+):
+    import time
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from wallpapers_drive.config import load_config
+    from wallpapers_drive.database import DriveItemRecord
+    from wallpapers_drive.drive import FOLDER_MIME_TYPE
+    from wallpapers_drive.drive_actions import (
+        DriveTransferItem,
+        ReceivedDriveItem,
+    )
+    from wallpapers_drive.gui import MainWindow
+
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    downloads = local_dir / "Downloads"
+    downloads.mkdir()
+    config = load_config(
+        env={},
+        overrides={
+            "local_dir": local_dir,
+            "credentials_file": tmp_path / "credentials.json",
+            "token_file": tmp_path / "token.json",
+            "state_file": tmp_path / "state.json",
+            "database_file": tmp_path / "sync.db",
+            "connectivity_host": "127.0.0.1",
+            "connectivity_port": 1,
+            "connectivity_timeout": 0.05,
+            "connectivity_interval": 0.05,
+        },
+    )
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(config)
+    try:
+        window.engine.db.replace_drive_inventory(
+            [
+                DriveItemRecord(
+                    "folder-1", "Projects", FOLDER_MIME_TYPE, "root-real"
+                ),
+                DriveItemRecord(
+                    "file-1", "existing.png", "image/png", "folder-1", size=10
+                ),
+                DriveItemRecord(
+                    "file-2", "move-me.png", "image/png", "folder-1", size=20
+                ),
+            ],
+            "root-real",
+            "token-1",
+            "2026-12-19T05:00:00Z",
+        )
+
+        class FakeDriveService:
+            def __init__(self) -> None:
+                self.sent: list[tuple[Path, str, dict]] = []
+                self.received: list[tuple[str, str, Path]] = []
+                self.deleted: list[str] = []
+                self._next = 0
+
+            def send_local_path_to_drive(
+                self, path, destination_folder_id, *, existing_items=None
+            ):
+                source = Path(path)
+                self.sent.append(
+                    (
+                        source,
+                        destination_folder_id,
+                        dict(existing_items or {}),
+                    )
+                )
+                self._next += 1
+                return [
+                    DriveTransferItem(
+                        relative_path="",
+                        file_id=f"uploaded-{self._next}",
+                        name=source.name,
+                        is_folder=source.is_dir(),
+                    )
+                ]
+
+            def receive_from_drive(
+                self, file_id, name, mime_type, destination_dir
+            ):
+                destination = Path(destination_dir)
+                self.received.append((file_id, name, destination))
+                target = destination / name
+                target.write_bytes(b"downloaded")
+                return [
+                    ReceivedDriveItem(
+                        file_id=file_id,
+                        name=name,
+                        mime_type=mime_type,
+                        local_path=target,
+                        is_folder=False,
+                    )
+                ]
+
+            def delete(self, file_id: str) -> None:
+                self.deleted.append(file_id)
+
+        fake = FakeDriveService()
+        window.drive_service = fake
+        window._online_mode_check.setChecked(False)
+        window._refresh_status()
+
+        def find_drive_node(name: str):
+            root = window._drive_tree.topLevelItem(0)
+
+            def visit(node):
+                if node.text(0) == name:
+                    return node
+                for index in range(node.childCount()):
+                    found = visit(node.child(index))
+                    if found is not None:
+                        return found
+                return None
+
+            return visit(root)
+
+        # Cut a Drive item and paste it into a local folder while offline.
+        existing_node = find_drive_node("existing.png")
+        assert existing_node is not None
+        window._select_drive_item(existing_node)
+        window._cut_drive_selection()
+        assert window._clipboard is not None
+        window._paste_into_local(downloads)
+        assert window._clipboard is None
+        assert not (downloads / "existing.png").exists()
+
+        # Drop another Drive item onto the local folder (copy semantics).
+        window._handle_drive_drop_on_local(
+            [
+                {
+                    "file_id": "file-2",
+                    "name": "move-me.png",
+                    "is_folder": False,
+                    "mime_type": "image/png",
+                }
+            ],
+            str(downloads),
+        )
+
+        # Cut a local file and paste it into a Drive folder (move).
+        song = local_dir / "song.txt"
+        song.write_text("song")
+        QTest.qWait(120)
+        song_index = window._model.index(str(song))
+        assert song_index.isValid()
+        window._select_local_index(song_index)
+        window._cut_local_selection()
+        assert window._clipboard is not None
+        window._paste_into_drive("folder-1")
+        assert window._clipboard is None
+        assert song.exists()  # removed only once the transfer really runs
+
+        # Drop another local file onto the Drive folder (send, keep local).
+        photo = local_dir / "photo.png"
+        photo.write_bytes(b"photo")
+        QTest.qWait(120)
+        window._handle_local_drop_on_drive([str(photo)], "folder-1")
+
+        window._refresh_status()
+        assert window.engine.db.drive_pending_count() == 4
+        assert window.engine.transfer_barrier is True
+        assert fake.sent == [] and fake.received == [] and fake.deleted == []
+        assert song.exists() and photo.exists()
+        assert list(downloads.iterdir()) == []
+
+        ops = window.engine.db.drive_pending_operations()
+        assert [op.operation for op in ops] == [
+            "drive_drive_to_local",
+            "drive_drive_to_local",
+            "drive_local_to_drive",
+            "drive_local_to_drive",
+        ]
+        assert ops[0].payload["item"]["file_id"] == "file-1"
+        assert ops[0].payload["item"]["parent_id"] == "folder-1"
+        assert ops[0].payload["destination_relative"] == "Downloads"
+        assert ops[0].payload["remove_drive_sources"] is True
+        assert ops[1].payload["item"]["file_id"] == "file-2"
+        assert ops[1].payload["remove_drive_sources"] is False
+        assert ops[2].payload["relative_path"] == "song.txt"
+        assert ops[2].payload["destination_folder_id"] == "folder-1"
+        assert ops[2].payload["remove_local_sources"] is True
+        assert ops[3].payload["relative_path"] == "photo.png"
+        assert ops[3].payload["remove_local_sources"] is False
+
+        queue_texts = [
+            window._queue_list.item(i).text()
+            for i in range(window._queue_list.count())
+        ]
+        assert any(
+            "Move Drive -> local: existing.png -> Downloads" in text
+            for text in queue_texts
+        )
+        assert any(
+            "Copy Drive -> local: move-me.png -> Downloads" in text
+            for text in queue_texts
+        )
+        assert any(
+            "Move local -> Drive: song.txt -> folder folder-1" in text
+            for text in queue_texts
+        )
+        assert any(
+            "Send local -> Drive: photo.png -> folder folder-1" in text
+            for text in queue_texts
+        )
+
+        # Simulated reconnect replays all four transfers and removes the
+        # cut sources from their original sections.
+        window.drive_queue.set_online(True)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and (
+            window.engine.db.drive_pending_count() > 0
+            or window.engine.transfer_barrier
+        ):
+            time.sleep(0.02)
+        assert window.engine.db.drive_pending_count() == 0
+        assert window.engine.transfer_barrier is False
+
+        assert [(path, destination) for path, destination, _ in fake.sent] == [
+            (song.resolve(), "folder-1"),
+            (photo.resolve(), "folder-1"),
+        ]
+        assert [(file_id, name, destination) for file_id, name, destination in fake.received] == [
+            ("file-1", "existing.png", downloads.resolve()),
+            ("file-2", "move-me.png", downloads.resolve()),
+        ]
+        assert fake.deleted == ["file-1"]
+        assert not song.exists()
+        assert photo.exists()
+        assert (downloads / "existing.png").read_bytes() == b"downloaded"
+        assert (downloads / "move-me.png").read_bytes() == b"downloaded"
+
+        assert window.engine.db.get_drive_item("file-1") is None
+        assert window.engine.db.get_drive_item("file-2") is not None
+        assert window.engine.db.get_remote_item("song.txt") is None
+        assert window.engine.db.get_remote_item("photo.png") is not None
+        assert window.engine.db.get_remote_item("Downloads/existing.png") is None
+        assert (
+            window.engine.db.get_remote_item("Downloads/move-me.png") is not None
+        )
     finally:
         window._shutdown()
         app.processEvents()

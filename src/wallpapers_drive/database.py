@@ -66,6 +66,7 @@ class SyncDatabase:
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(str(path), check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
+        self._queue_revision = 0
         with self._lock:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._create_schema()
@@ -74,6 +75,14 @@ class SyncDatabase:
         self._connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS pending_operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                operation TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS drive_pending_operations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 operation TEXT NOT NULL,
                 payload TEXT NOT NULL,
@@ -287,6 +296,115 @@ class SyncDatabase:
             root_id=settings.get(self._SETTING_INVENTORY_ROOT),
         )
 
+    def upsert_drive_item(self, item: DriveItemRecord) -> None:
+        """Insert/update one cached Drive item and bump the inventory revision."""
+        with self._lock:
+            self._insert_drive_item(self._connection, item)
+            self._bump_inventory_revision_locked()
+            self._connection.commit()
+
+    def get_drive_item(self, file_id: str) -> DriveItemRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT file_id, name, mime_type, parent_id, size, "
+                "modified_time, web_view_link, md5 FROM drive_items "
+                "WHERE file_id = ?",
+                (file_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return DriveItemRecord(
+            file_id=str(row["file_id"]),
+            name=str(row["name"]),
+            mime_type=str(row["mime_type"]),
+            parent_id=row["parent_id"],
+            size=int(row["size"]) if row["size"] is not None else None,
+            modified_time=row["modified_time"],
+            web_view_link=row["web_view_link"],
+            md5=row["md5"],
+        )
+
+    def rename_drive_item(self, file_id: str, name: str) -> bool:
+        with self._lock:
+            cursor = self._connection.execute(
+                "UPDATE drive_items SET name = ? WHERE file_id = ?",
+                (name, file_id),
+            )
+            if cursor.rowcount:
+                self._bump_inventory_revision_locked()
+            self._connection.commit()
+            return bool(cursor.rowcount)
+
+    def move_drive_item_cache(
+        self,
+        file_id: str,
+        parent_id: str,
+        *,
+        name: str | None = None,
+    ) -> bool:
+        with self._lock:
+            if name is None:
+                cursor = self._connection.execute(
+                    "UPDATE drive_items SET parent_id = ? WHERE file_id = ?",
+                    (parent_id, file_id),
+                )
+            else:
+                cursor = self._connection.execute(
+                    "UPDATE drive_items SET parent_id = ?, name = ? WHERE file_id = ?",
+                    (parent_id, name, file_id),
+                )
+            if cursor.rowcount:
+                self._bump_inventory_revision_locked()
+            self._connection.commit()
+            return bool(cursor.rowcount)
+
+    def delete_drive_item(self, file_id: str) -> None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM drive_items WHERE file_id = ?", (file_id,)
+            ).fetchone()
+            if row is not None:
+                self._delete_drive_subtree_locked(file_id)
+                self._bump_inventory_revision_locked()
+            self._connection.commit()
+
+    def remap_drive_item_id(self, old_id: str, new_id: str) -> None:
+        """Replace an optimistic temporary Drive ID once the real ID is known."""
+        if old_id == new_id:
+            return
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM drive_items WHERE file_id = ?", (old_id,)
+            ).fetchone()
+            changed = False
+            if row is not None:
+                existing = self._connection.execute(
+                    "SELECT 1 FROM drive_items WHERE file_id = ?", (new_id,)
+                ).fetchone()
+                if existing is not None:
+                    self._connection.execute(
+                        "DELETE FROM drive_items WHERE file_id = ?", (old_id,)
+                    )
+                else:
+                    self._connection.execute(
+                        "UPDATE drive_items SET file_id = ? WHERE file_id = ?",
+                        (new_id, old_id),
+                    )
+                self._connection.execute(
+                    "UPDATE drive_items SET parent_id = ? WHERE parent_id = ?",
+                    (new_id, old_id),
+                )
+                changed = True
+            else:
+                cursor = self._connection.execute(
+                    "UPDATE drive_items SET parent_id = ? WHERE parent_id = ?",
+                    (new_id, old_id),
+                )
+                changed = bool(cursor.rowcount)
+            if changed:
+                self._bump_inventory_revision_locked()
+                self._connection.commit()
+
     def reset_workspace(self) -> None:
         """Forget pending operations and Drive mappings (used when changing local folder)."""
         with self._lock:
@@ -294,6 +412,7 @@ class SyncDatabase:
             self._connection.execute("DELETE FROM remote_items")
             self._connection.execute("DELETE FROM app_settings WHERE key = 'bootstrapped'")
             self._connection.commit()
+            self._bump_queue_revision_locked()
 
     # ------------------------- pending operations -------------------------
 
@@ -304,6 +423,7 @@ class SyncDatabase:
                 (operation, json.dumps(payload)),
             )
             self._connection.commit()
+            self._bump_queue_revision_locked()
             return int(cursor.lastrowid)
 
     def pending_operations(self) -> list[PendingOperation]:
@@ -330,12 +450,25 @@ class SyncDatabase:
             ).fetchone()
         return int(row["total"]) if row is not None else 0
 
+    def queue_revision(self) -> int:
+        """Return a cheap counter that changes whenever the pending queue changes.
+
+        The GUI uses it to avoid re-reading and re-parsing the whole queue on
+        every status refresh.
+        """
+        with self._lock:
+            return self._queue_revision
+
+    def _bump_queue_revision_locked(self) -> None:
+        self._queue_revision += 1
+
     def delete_operation(self, operation_id: int) -> None:
         with self._lock:
             self._connection.execute(
                 "DELETE FROM pending_operations WHERE id = ?", (operation_id,)
             )
             self._connection.commit()
+            self._bump_queue_revision_locked()
 
     def delete_operations(self, operation_ids: list[int]) -> None:
         if not operation_ids:
@@ -347,6 +480,7 @@ class SyncDatabase:
                 operation_ids,
             )
             self._connection.commit()
+            self._bump_queue_revision_locked()
 
     def bump_attempt(self, operation_id: int, error: str) -> int:
         with self._lock:
@@ -356,10 +490,139 @@ class SyncDatabase:
                 (error[:2000], operation_id),
             )
             self._connection.commit()
+            self._bump_queue_revision_locked()
             row = self._connection.execute(
                 "SELECT attempts FROM pending_operations WHERE id = ?", (operation_id,)
             ).fetchone()
         return int(row["attempts"]) if row is not None else 0
+
+    # ---------------------- Drive-wide pending operations ----------------------
+
+    def enqueue_drive_operation(
+        self, operation: str, payload: Mapping[str, Any]
+    ) -> int:
+        with self._lock:
+            cursor = self._connection.execute(
+                "INSERT INTO drive_pending_operations (operation, payload) "
+                "VALUES (?, ?)",
+                (operation, json.dumps(payload)),
+            )
+            self._connection.commit()
+            self._bump_queue_revision_locked()
+            return int(cursor.lastrowid)
+
+    def drive_pending_operations(self) -> list[PendingOperation]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id, operation, payload, attempts, created_at "
+                "FROM drive_pending_operations ORDER BY id"
+            ).fetchall()
+        return [
+            PendingOperation(
+                id=int(row["id"]),
+                operation=str(row["operation"]),
+                payload=json.loads(row["payload"]),
+                attempts=int(row["attempts"]),
+                created_at=str(row["created_at"]),
+            )
+            for row in rows
+        ]
+
+    def drive_pending_count(self) -> int:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COUNT(*) AS total FROM drive_pending_operations"
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def delete_drive_operation(self, operation_id: int) -> None:
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM drive_pending_operations WHERE id = ?",
+                (operation_id,),
+            )
+            self._connection.commit()
+            self._bump_queue_revision_locked()
+
+    def delete_drive_operations_referencing(self, file_ids: set[str]) -> None:
+        """Drop queued Drive operations whose payload mentions any of ``file_ids``."""
+        if not file_ids:
+            return
+
+        def references(value: Any) -> bool:
+            if isinstance(value, str):
+                return value in file_ids
+            if isinstance(value, list):
+                return any(references(entry) for entry in value)
+            if isinstance(value, dict):
+                return any(references(entry) for entry in value.values())
+            return False
+
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id, payload FROM drive_pending_operations"
+            ).fetchall()
+            doomed = [
+                int(row["id"])
+                for row in rows
+                if references(json.loads(row["payload"]))
+            ]
+            if not doomed:
+                return
+            placeholders = ",".join("?" for _ in doomed)
+            self._connection.execute(
+                f"DELETE FROM drive_pending_operations WHERE id IN ({placeholders})",
+                doomed,
+            )
+            self._connection.commit()
+            self._bump_queue_revision_locked()
+
+    def bump_drive_attempt(self, operation_id: int, error: str) -> int:
+        with self._lock:
+            self._connection.execute(
+                "UPDATE drive_pending_operations SET attempts = attempts + 1, "
+                "last_error = ? WHERE id = ?",
+                (error[:2000], operation_id),
+            )
+            self._connection.commit()
+            self._bump_queue_revision_locked()
+            row = self._connection.execute(
+                "SELECT attempts FROM drive_pending_operations WHERE id = ?",
+                (operation_id,),
+            ).fetchone()
+        return int(row["attempts"]) if row is not None else 0
+
+    def remap_drive_pending_ids(self, old_id: str, new_id: str) -> None:
+        """Rewrite queued Drive operation payloads after a temp ID is resolved."""
+        if old_id == new_id:
+            return
+
+        def remap(value: Any) -> Any:
+            if isinstance(value, str):
+                return new_id if value == old_id else value
+            if isinstance(value, list):
+                return [remap(entry) for entry in value]
+            if isinstance(value, dict):
+                return {key: remap(entry) for key, entry in value.items()}
+            return value
+
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id, payload FROM drive_pending_operations"
+            ).fetchall()
+            changed = False
+            for row in rows:
+                payload = json.loads(row["payload"])
+                updated = remap(payload)
+                if updated != payload:
+                    self._connection.execute(
+                        "UPDATE drive_pending_operations SET payload = ? WHERE id = ?",
+                        (json.dumps(updated), int(row["id"])),
+                    )
+                    changed = True
+            if changed:
+                self._connection.commit()
+                self._bump_queue_revision_locked()
 
     # ----------------------------- remote items -----------------------------
 
@@ -530,6 +793,7 @@ class SyncDatabase:
                     (json.dumps(merged), int(row["id"])),
                 )
             self._connection.commit()
+            self._bump_queue_revision_locked()
 
     def set_local_present(self, relative_path: str, present: bool) -> None:
         with self._lock:

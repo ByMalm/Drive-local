@@ -436,3 +436,92 @@ def test_bootstrap_adopts_remote_duplicate_without_uploading_again(tmp_path: Pat
     finally:
         engine.stop()
         engine.db.close()
+
+
+def test_manual_offline_mode_queues_changes_and_replays_when_reenabled(
+    tmp_path: Path,
+):
+    engine, fake, _state, local_dir, _monitor = _make_engine(tmp_path)
+    (local_dir / "a.txt").write_text("alpha")
+    engine.start()
+    try:
+        _wait_for(
+            lambda: engine.status().pending == 0 and "a.txt" in fake.path_map()
+        )
+        engine.set_online_mode(False)
+        assert engine.online_mode is False
+        assert engine.status().online_mode is False
+        assert engine.status().online is False
+        assert engine.db.get_setting("online_mode") == "0"
+
+        (local_dir / "Album").mkdir()
+        (local_dir / "Album" / "offline.txt").write_text("queued while offline")
+        _wait_for(lambda: engine.status().pending >= 2)
+        time.sleep(0.3)
+        assert "Album" not in fake.path_map()
+        assert "Album/offline.txt" not in fake.path_map()
+
+        engine.set_online_mode(True)
+        assert engine.online_mode is True
+        assert engine.db.get_setting("online_mode") == "1"
+        _wait_for(
+            lambda: engine.status().pending == 0
+            and "Album" in fake.path_map()
+            and "Album/offline.txt" in fake.path_map()
+        )
+        assert fake.path_map()["Album/offline.txt"]["md5"] == compute_md5(
+            local_dir / "Album" / "offline.txt"
+        )
+    finally:
+        engine.stop()
+        engine.db.close()
+
+
+def test_online_mode_setting_persists_across_engine_instances(tmp_path: Path):
+    engine, _fake, _state, _local_dir, _monitor = _make_engine(tmp_path)
+    config = engine.config
+    try:
+        assert engine.online_mode is True
+        engine.set_online_mode(False)
+        assert engine.db.get_setting("online_mode") == "0"
+    finally:
+        engine.db.close()
+
+    second = SyncEngine(
+        config,
+        monitor=ConnectivityMonitor(checker=lambda: True, interval=0.02),
+        credentials_loader=lambda _cfg: object(),
+        client_factory=lambda _creds: FakeDriveClient(),
+    )
+    try:
+        assert second.online_mode is False
+        assert second.status().online_mode is False
+        assert second.status().online is False
+    finally:
+        second.db.close()
+
+
+def test_transfer_barrier_pauses_local_sync_until_released(tmp_path: Path):
+    engine, fake, _state, local_dir, _monitor = _make_engine(tmp_path)
+    (local_dir / "first.txt").write_text("first")
+    engine.start()
+    try:
+        _wait_for(
+            lambda: engine.status().pending == 0 and "first.txt" in fake.path_map()
+        )
+        engine.set_transfer_barrier(True)
+        assert engine.transfer_barrier is True
+        (local_dir / "second.txt").write_text("second")
+        _wait_for(lambda: engine.status().pending >= 1)
+        time.sleep(0.3)
+        assert "second.txt" not in fake.path_map()
+
+        engine.set_transfer_barrier(False)
+        assert engine.transfer_barrier is False
+        _wait_for(
+            lambda: engine.status().pending == 0
+            and "second.txt" in fake.path_map()
+        )
+    finally:
+        engine.stop()
+        engine.db.close()

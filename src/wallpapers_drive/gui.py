@@ -24,6 +24,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QFileSystemModel,
     QHBoxLayout,
@@ -63,6 +64,7 @@ from .dnd import (
 from .drive import FOLDER_MIME_TYPE
 from .drive_actions import DriveRemoteService, validate_item_name
 from .drive_monitor import DriveMonitor
+from .drive_queue import DriveMutationQueue
 from .errors import ConfigError
 from .files import compute_md5, copy_local_entry
 from .sync_engine import SyncEngine
@@ -143,6 +145,30 @@ def _describe_operation(operation: PendingOperation) -> str:
     return f"{operation.operation}: {payload}"
 
 
+def _describe_drive_operation(operation: PendingOperation) -> str:
+    payload = operation.payload
+    if operation.operation == "drive_create_folder":
+        return f"Drive: Create folder: {payload.get('name', '?')}"
+    if operation.operation == "drive_create_file":
+        return f"Drive: Create file: {payload.get('name', '?')}"
+    if operation.operation == "drive_rename_item":
+        return f"Drive: Rename: {payload.get('old_name') or payload.get('file_id', '?')} -> {payload.get('new_name', '?')}"
+    if operation.operation == "drive_local_to_drive":
+        action = "Move local -> Drive" if payload.get("remove_local_sources") else "Send local -> Drive"
+        return (
+            f"Drive: {action}: {payload.get('relative_path', '?')} -> "
+            f"folder {payload.get('destination_folder_id', '?')}"
+        )
+    if operation.operation == "drive_drive_to_local":
+        item = payload.get("item") or {}
+        action = "Move Drive -> local" if payload.get("remove_drive_sources") else "Copy Drive -> local"
+        destination = payload.get("destination_relative") or "(sync root)"
+        return (
+            f"Drive: {action}: {item.get('name', '?')} -> {destination}"
+        )
+    return f"Drive {operation.operation}: {payload}"
+
+
 class MainWindow(QMainWindow):
     """Main application window with local file tree and pending operations queue."""
 
@@ -154,14 +180,23 @@ class MainWindow(QMainWindow):
         self.engine = SyncEngine(config)
         self.drive_monitor = DriveMonitor(config, database=self.engine.db)
         self.drive_service = DriveRemoteService(config)
+        self.drive_queue = DriveMutationQueue(
+            config,
+            database=self.engine.db,
+            service_provider=lambda: self.drive_service,
+            on_flush=self.drive_monitor.request_sync,
+            engine=self.engine,
+        )
         self.engine.add_connectivity_listener(self.drive_monitor.set_online)
+        self.engine.add_connectivity_listener(self.drive_queue.set_online)
         self.remoteActionFinished.connect(self._on_remote_action_finished)
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
+        self._tray_online_action: QAction | None = None
         self._tray_hint_shown = False
         self._quitting = False
         self._stopped = False
-        self._last_queue_signature: tuple = ()
+        self._last_queue_revision = -1
         self._last_drive_revision = -1
         self._drive_tree_root: QTreeWidgetItem | None = None
         self._clipboard: TransferClipboard | None = None
@@ -172,6 +207,7 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         self._set_tree_root(self.engine.local_dir)
         self.drive_monitor.start()
+        self.drive_queue.start()
         self.engine.start()
 
         self._timer = QTimer(self)
@@ -205,6 +241,14 @@ class MainWindow(QMainWindow):
         sync_button = QPushButton("Sync now")
         sync_button.clicked.connect(self._sync_now)
         folder_row.addWidget(sync_button)
+        self._online_mode_check = QCheckBox("Online mode")
+        self._online_mode_check.setChecked(self.engine.online_mode)
+        self._online_mode_check.setToolTip(
+            "Uncheck to work offline: no network requests are made and local "
+            "changes are queued until online mode is enabled again."
+        )
+        self._online_mode_check.toggled.connect(self._set_online_mode)
+        folder_row.addWidget(self._online_mode_check)
         root_layout.addLayout(folder_row)
 
         actions_row = QHBoxLayout()
@@ -378,6 +422,12 @@ class MainWindow(QMainWindow):
         sync_action = QAction("Sync now", self)
         sync_action.triggered.connect(self._sync_now)
         menu.addAction(sync_action)
+        online_action = QAction("Online mode", self)
+        online_action.setCheckable(True)
+        online_action.setChecked(self.engine.online_mode)
+        online_action.toggled.connect(self._set_online_mode)
+        menu.addAction(online_action)
+        self._tray_online_action = online_action
         menu.addSeparator()
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(self._quit)
@@ -483,6 +533,12 @@ class MainWindow(QMainWindow):
         paths = self._selected_paths() if index.isValid() else []
         destination = self._local_context_destination(index)
         menu = QMenu(self)
+        new_folder_action = menu.addAction("New folder")
+        new_folder_action.triggered.connect(self._new_folder)
+        new_file_action = menu.addAction("New file")
+        new_file_action.triggered.connect(self._new_file)
+        if paths or self._clipboard is not None:
+            menu.addSeparator()
         if paths:
             move_action = menu.addAction("Move to...")
             move_action.triggered.connect(self._move_item)
@@ -560,6 +616,12 @@ class MainWindow(QMainWindow):
         entries = self._selected_drive_entries() if item is not None else []
         destination = self._drive_context_destination(item)
         menu = QMenu(self)
+        new_folder_action = menu.addAction("New folder")
+        new_folder_action.triggered.connect(self._new_drive_folder)
+        new_file_action = menu.addAction("New file")
+        new_file_action.triggered.connect(self._new_drive_file)
+        if entries or self._clipboard is not None:
+            menu.addSeparator()
         if entries:
             move_action = menu.addAction("Move to...")
             move_action.triggered.connect(self._move_drive_item)
@@ -756,23 +818,80 @@ class MainWindow(QMainWindow):
         self._refresh_status()
 
     def _sync_now(self) -> None:
+        if not self.engine.online_mode:
+            self.statusBar().showMessage(
+                "Offline mode is on - enable Online mode to sync", 4000
+            )
+            return
         self.engine.trigger_sync_now()
         self.drive_monitor.request_sync(min_interval=2.0)
         self._refresh_status()
 
     def _refresh_drive_now(self) -> None:
+        if not self.engine.online_mode:
+            self.statusBar().showMessage(
+                "Offline mode is on - enable Online mode to refresh Drive", 4000
+            )
+            return
         self.drive_monitor.request_sync()
         self._refresh_status()
 
-    def _require_drive_online(self) -> bool:
-        if self.drive_monitor.status().online is True:
-            return True
-        QMessageBox.warning(
-            self,
-            "Google Drive unavailable",
-            "Google Drive actions need an internet connection. "
-            "The cached Drive snapshot remains browsable offline.",
+    def _set_online_mode(self, enabled: bool) -> None:
+        self.engine.set_online_mode(enabled)
+        if enabled:
+            self.statusBar().showMessage(
+                "Online mode enabled - queued changes will sync automatically", 4000
+            )
+        else:
+            self.statusBar().showMessage(
+                "Offline mode enabled - local changes are queued", 4000
+            )
+        self._refresh_status()
+
+    def _sync_online_mode_controls(self, enabled: bool) -> None:
+        self._online_mode_check.blockSignals(True)
+        self._online_mode_check.setChecked(enabled)
+        self._online_mode_check.blockSignals(False)
+        action = self._tray_online_action
+        if action is not None:
+            action.blockSignals(True)
+            action.setChecked(enabled)
+            action.blockSignals(False)
+
+    def _drive_online_available(self) -> bool:
+        return (
+            self.drive_monitor.status().online is True
+            and self.engine.online_mode
         )
+
+    def _drive_transfer_online(self) -> bool:
+        """Return whether cross-section transfers can run directly now.
+
+        When offline they are queued instead of showing the online-required
+        warning. Honor an explicitly overridden ``_require_drive_online`` hook
+        so tests/embedders can still force the direct path.
+        """
+        if self._drive_online_available():
+            return True
+        override = self.__dict__.get("_require_drive_online")
+        if override is not None:
+            return bool(override())
+        return False
+
+    def _require_drive_online(self) -> bool:
+        if self._drive_online_available():
+            return True
+        if not self.engine.online_mode:
+            detail = (
+                "Offline mode is on. Enable Online mode to use Google Drive "
+                "actions. Local changes are still queued."
+            )
+        else:
+            detail = (
+                "Google Drive actions need an internet connection. "
+                "The cached Drive snapshot remains browsable offline."
+            )
+        QMessageBox.warning(self, "Google Drive unavailable", detail)
         return False
 
     def _run_remote_action(
@@ -881,8 +1000,6 @@ class MainWindow(QMainWindow):
         return top
 
     def _new_drive_folder(self) -> None:
-        if not self._require_drive_online():
-            return
         parent_id = self._selected_drive_folder_id()
         name, ok = QInputDialog.getText(
             self, "New folder in Google Drive", "Folder name:"
@@ -894,6 +1011,13 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid name", str(exc))
             return
+        if not self._drive_online_available():
+            self.drive_queue.queue_create_folder(folder_name, parent_id)
+            self.statusBar().showMessage(
+                f"Drive folder '{folder_name}' queued until online", 5000
+            )
+            self._refresh_status()
+            return
         self._run_remote_action(
             lambda: self.drive_service.create_folder(folder_name, parent_id),
             f"Drive folder '{folder_name}' created",
@@ -901,8 +1025,6 @@ class MainWindow(QMainWindow):
         )
 
     def _new_drive_file(self) -> None:
-        if not self._require_drive_online():
-            return
         parent_id = self._selected_drive_folder_id()
         name, ok = QInputDialog.getText(
             self, "New file in Google Drive", "File name (with extension):"
@@ -914,6 +1036,13 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid name", str(exc))
             return
+        if not self._drive_online_available():
+            self.drive_queue.queue_create_file(file_name, parent_id)
+            self.statusBar().showMessage(
+                f"Drive file '{file_name}' queued until online", 5000
+            )
+            self._refresh_status()
+            return
         self._run_remote_action(
             lambda: self.drive_service.create_file(file_name, parent_id),
             f"Drive file '{file_name}' created",
@@ -921,8 +1050,6 @@ class MainWindow(QMainWindow):
         )
 
     def _rename_drive_item(self) -> None:
-        if not self._require_drive_online():
-            return
         selected = self._selected_drive_entry()
         if selected is None:
             QMessageBox.information(
@@ -948,6 +1075,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid name", str(exc))
             return
         if cleaned == current_name:
+            return
+        if not self._drive_online_available():
+            self.drive_queue.queue_rename(file_id, cleaned)
+            self.statusBar().showMessage(
+                f"Drive rename to '{cleaned}' queued until online", 5000
+            )
+            self._refresh_status()
             return
         self._run_remote_action(
             lambda: self.drive_service.rename(file_id, cleaned),
@@ -1371,8 +1505,6 @@ class MainWindow(QMainWindow):
         success_message: str | None = None,
         remove_local_sources: bool = False,
     ) -> bool:
-        if not self._require_drive_online():
-            return False
         root = self.engine.local_dir.resolve()
         resolved_sources: list[Path] = []
         seen: set[str] = set()
@@ -1402,6 +1534,28 @@ class MainWindow(QMainWindow):
             for source in resolved_sources
             if not (set(source.parents) & selected_set)
         ]
+        if not self._drive_transfer_online():
+            queued = self.drive_queue.queue_local_to_drive(
+                resolved_sources,
+                destination_folder_id,
+                remove_local_sources=remove_local_sources,
+            )
+            if queued:
+                if remove_local_sources:
+                    message = (
+                        f"'{resolved_sources[0].name}' move to Google Drive queued until online"
+                        if queued == 1
+                        else f"{queued} moves to Google Drive queued until online"
+                    )
+                else:
+                    message = (
+                        f"'{resolved_sources[0].name}' send to Google Drive queued until online"
+                        if queued == 1
+                        else f"{queued} items queued to send to Google Drive until online"
+                    )
+                self.statusBar().showMessage(message, 5000)
+                self._refresh_status()
+            return bool(queued)
         remote_items = self.engine.db.list_remote_items()
         plans: list[
             tuple[
@@ -1518,8 +1672,6 @@ class MainWindow(QMainWindow):
         *,
         remove_drive_sources: bool = False,
     ) -> bool:
-        if not self._require_drive_online():
-            return False
         root = self.engine.local_dir.resolve()
         try:
             destination = destination_dir.resolve()
@@ -1559,6 +1711,32 @@ class MainWindow(QMainWindow):
         normalized = self._top_level_drive_items(normalized)
         if not normalized:
             return False
+        if not self._drive_transfer_online():
+            queued = self.drive_queue.queue_drive_to_local(
+                normalized,
+                destination,
+                remove_drive_sources=remove_drive_sources,
+            )
+            if queued:
+                if remove_drive_sources:
+                    message = (
+                        f"'{normalized[0]['name']}' move to local folder "
+                        f"'{destination.name}' queued until online"
+                        if queued == 1
+                        else f"{queued} Drive moves to local folder "
+                        f"'{destination.name}' queued until online"
+                    )
+                else:
+                    message = (
+                        f"'{normalized[0]['name']}' copy to local folder "
+                        f"'{destination.name}' queued until online"
+                        if queued == 1
+                        else f"{queued} Drive copies to local folder "
+                        f"'{destination.name}' queued until online"
+                    )
+                self.statusBar().showMessage(message, 5000)
+                self._refresh_status()
+            return bool(queued)
 
         def action() -> None:
             source_file_ids: set[str] = set()
@@ -1845,7 +2023,12 @@ class MainWindow(QMainWindow):
 
     def _refresh_status(self) -> None:
         status = self.engine.status()
-        if status.online is True:
+        if hasattr(self, "_online_mode_check"):
+            self._sync_online_mode_controls(status.online_mode)
+        if not status.online_mode:
+            self._online_label.setText("Offline mode (manual) - changes are queued")
+            self._online_label.setStyleSheet("color: #ef6c00; font-weight: bold;")
+        elif status.online is True:
             self._online_label.setText("Online")
             self._online_label.setStyleSheet("color: #2e7d32; font-weight: bold;")
         elif status.online is False:
@@ -1855,22 +2038,27 @@ class MainWindow(QMainWindow):
             self._online_label.setText("Checking connection...")
             self._online_label.setStyleSheet("color: #757575; font-weight: bold;")
 
+        drive_pending = self.engine.db.drive_pending_count()
+        total_pending = status.pending + drive_pending
         syncing = " (syncing...)" if status.syncing else ""
-        self._pending_label.setText(f"Pending: {status.pending}{syncing}")
+        self._pending_label.setText(f"Pending: {total_pending}{syncing}")
         self._message_label.setText(status.message)
         self._folder_label.setText(str(self.engine.local_dir))
 
-        operations = self.engine.pending_operations()
-        signature = tuple(
-            (op.id, op.operation, repr(sorted(op.payload.items())), op.attempts)
-            for op in operations
+        self._queue_title.setText(
+            f"Pending changes (offline queue): {total_pending}"
         )
-        if signature != self._last_queue_signature:
-            self._last_queue_signature = signature
-            self._queue_title.setText(f"Pending changes (offline queue): {len(operations)}")
+        revision = self.engine.db.queue_revision()
+        if revision != self._last_queue_revision:
+            self._last_queue_revision = revision
+            operations = self.engine.pending_operations()
+            drive_operations = self.engine.db.drive_pending_operations()
             self._queue_list.clear()
-            for op in operations:
-                text = _describe_operation(op)
+            for op, describer in [
+                *((op, _describe_operation) for op in operations),
+                *((op, _describe_drive_operation) for op in drive_operations),
+            ]:
+                text = describer(op)
                 if op.attempts:
                     text += f"  [attempts: {op.attempts}]"
                 self._queue_list.addItem(text)
@@ -1894,10 +2082,15 @@ class MainWindow(QMainWindow):
                 parts.append(f"Last sync: {_format_timestamp(meta.synced_at)}")
             else:
                 parts.append("No Google Drive snapshot cached yet")
-            if monitor_status.online is False:
+            if not self.engine.online_mode:
+                parts.append("Offline mode (manual) - showing cached snapshot")
+            elif monitor_status.online is False:
                 parts.append("Offline - showing last saved snapshot")
             elif "error" in monitor_status.message.lower():
                 parts.append(monitor_status.message)
+            drive_pending = self.engine.db.drive_pending_count()
+            if drive_pending:
+                parts.append(f"{drive_pending} Drive change(s) queued")
         self._drive_status_label.setText(" | ".join(parts))
 
     def _rebuild_drive_tree(self, items: list, root_id: str | None) -> None:
@@ -2019,6 +2212,7 @@ class MainWindow(QMainWindow):
             return
         self._stopped = True
         self._timer.stop()
+        self.drive_queue.stop()
         self.drive_monitor.close()
         self.engine.stop()
         self.engine.db.close()

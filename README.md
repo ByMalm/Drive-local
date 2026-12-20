@@ -21,16 +21,29 @@ twice, even if it was renamed.
   with its last-sync timestamp.
 - **Multi-selection and context menu** – both trees support multi-selection
   (Ctrl/Shift-click). Right-clicking any file or folder opens a file-manager
-  context menu with **Move to...**, **Cut**, **Copy**, **Paste**, **Rename** and
-  **Delete** as appropriate; right-clicking empty space offers **Paste**.
+  context menu with **New folder**, **New file/document**, **Move to...**,
+  **Cut**, **Copy**, **Paste**, **Rename** and **Delete** as appropriate;
+  right-clicking empty space offers **New folder**, **New file/document** and
+  **Paste**. New files/folders and renames work offline and are replayed when
+  connectivity returns.
 - **Drag and drop** – drag one or more selected files/folders onto a folder in
   the main view to move them without dialogs; the drop target is highlighted
   while hovering. You can also drop on empty space to move to the root, or use
   the always-visible **Places** sidebar for cross-section transfers.
 - **Offline-first queue** – every local change (new folder, new/edited file,
-  rename, move, delete) is stored in a persistent SQLite queue. If Google Drive
-  is unreachable, operations stay queued and are replayed automatically as soon
-  as connectivity returns.
+  rename, move, delete) is stored in a persistent SQLite queue. Drive-wide
+  **create folder**, **create file** and **rename** actions from the Google
+  Drive tab are queued too, applied optimistically to the cached snapshot and
+  replayed automatically as soon as connectivity returns. Cross-section moves
+  and copies (local → Drive and Drive → local) also work offline: the source
+  metadata, source/destination paths and move/copy intent are saved in the
+  queue, and the real upload/download and source removal only happen when the
+  connection returns. If Google Drive is unreachable, operations stay queued
+  instead of failing.
+- **Manual online mode** – uncheck **Online mode** in the toolbar (or toggle it
+  from the tray menu) to work fully offline: no network requests are made, the
+  cached Drive snapshot remains browsable and local changes keep queueing. Enable
+  it again to replay everything that was queued.
 - **Bidirectional mapping** – local folders and files are mirrored in the
   configured Drive folder; local deletes move the matching Drive items to the
   Drive trash.
@@ -99,8 +112,11 @@ in Google Drive), create files, rename, move and delete items. Both trees allow
 **multi-selection** (Ctrl/Shift-click): **Delete**, **Move** and drag-and-drop
 act on every selected item, while **Rename** applies only when exactly one item
 is selected. The right panel lists pending operations (offline queue), and the
-status bar shows connectivity and pending count. Closing the window keeps the
-app in the system tray; choose **Quit** from the tray menu to exit.
+status bar shows connectivity and pending count. Uncheck **Online mode** in the
+top bar (or toggle it from the tray menu) to pause all network activity and sync
+work while still queueing local changes; check it again to sync automatically.
+The choice is saved between runs. Closing the window keeps the app in the
+system tray; choose **Quit** from the tray menu to exit.
 
 In Local sync, clicking **Move to...** on selected files or folders sends them
 directly to the root of Google Drive (**My Drive**) with a single click, without
@@ -127,8 +143,9 @@ list remains compact. You can then drop onto one of those main folders to use
 it as the exact destination in either direction, without opening the section.
 
 Right-click a selected file or folder in either tab for a standard context menu:
-**Move to...**, **Cut**, **Copy**, **Paste** (on folders or empty space),
-**Rename** (only with a single item selected) and **Delete**. **Move to...**
+**New folder**, **New file**, **Move to...**, **Cut**, **Copy**, **Paste** (on
+folders or empty space), **Rename** (only with a single item selected) and
+**Delete**. **Move to...**
 moves the selection to the destination root in one click without listing folder
 paths (Drive root for local items; My Drive root for Drive items). For any
 other folder destination, drag the selection onto that folder. Cut/Copy uses an
@@ -146,11 +163,16 @@ snapshot is shown with its timestamp and refreshed automatically when the
 connection returns.
 
 The Google Drive tab also has its own **New folder / New file / Rename / Delete /
-Move to...** toolbar. These actions operate directly on Google Drive through the
-API (creating empty files/folders, renaming, moving to My Drive root, and moving
-items to the Drive trash) without downloading anything; **Move to...** never
-opens a folder-path list, and dragging onto a folder picks that folder as the
-destination. An internet connection is required for those remote actions.
+Move to...** toolbar and matching right-click actions. Creating empty
+files/folders and renaming work offline: changes are shown immediately in the
+cached Drive tree, added to the pending queue and sent to Google Drive when the
+connection returns (temporary IDs are replaced with the real Drive IDs in both
+the cache and any later queued operations). **Delete** and **Move to...**
+operate directly on Google Drive through the API and still require a
+connection. Cross-section transfers (local ↔ Drive) also queue offline with
+their stored source and destination metadata and replay automatically once
+online. **Move to...** never opens a folder-path list, and dragging onto a
+folder picks that folder as the destination.
 
 ### Command line
 
@@ -242,6 +264,7 @@ Default paths follow the XDG base directory specification
 │   ├── connectivity.py         # Online/offline connectivity monitor
 │   ├── drive_monitor.py        # Full Drive metadata inventory + changes cache
 │   ├── drive_actions.py        # Direct remote CRUD and recursive transfers
+│   ├── drive_queue.py          # Persistent offline queue for Drive actions and transfers
 │   ├── clipboard.py            # Cut/copy clipboard state for the GUI
 │   ├── dnd.py                  # Drag-and-drop trees, places sidebar and MIME payloads
 │   ├── sync_engine.py          # Offline-first sync engine (watcher + queue worker)

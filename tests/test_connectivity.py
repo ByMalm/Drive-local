@@ -51,3 +51,32 @@ def test_listener_exception_does_not_break_monitor():
         _wait_for(lambda: len(calls) >= 2)
     finally:
         monitor.stop()
+
+
+def test_monitor_set_enabled_pauses_polling_and_reports_offline():
+    calls = {"count": 0}
+
+    def checker() -> bool:
+        calls["count"] += 1
+        return True
+
+    events: list[bool] = []
+    monitor = ConnectivityMonitor(checker=checker, interval=0.01)
+    monitor.add_listener(events.append)
+    monitor.start()
+    try:
+        _wait_for(lambda: events == [True])
+        monitor.set_enabled(False)
+        assert monitor.online is False
+        assert events[-1] is False
+        count = calls["count"]
+        time.sleep(0.05)
+        assert calls["count"] == count
+        assert monitor.check_now() is False
+        assert calls["count"] == count
+
+        monitor.set_enabled(True)
+        _wait_for(lambda: monitor.online is True)
+        assert calls["count"] > count
+    finally:
+        monitor.stop()

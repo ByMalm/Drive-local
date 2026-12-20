@@ -63,3 +63,29 @@ def test_reset_workspace_clears_queue_and_mappings_but_keeps_folder(tmp_path: Pa
     assert db.get_setting("bootstrapped") is None
     assert db.get_setting("local_dir") == "/tmp/wallpapers"
     db.close()
+
+
+def test_queue_revision_tracks_every_queue_mutation(tmp_path: Path):
+    db = SyncDatabase(tmp_path / "sync.db")
+    try:
+        revisions = [db.queue_revision()]
+        first = db.enqueue("upload_file", {"path": "docs/a.txt"})
+        revisions.append(db.queue_revision())
+        second = db.enqueue("upload_file", {"path": "docs/b.txt"})
+        revisions.append(db.queue_revision())
+        db.bump_attempt(first, "boom")
+        revisions.append(db.queue_revision())
+        db.rewrite_pending_prefix("docs", "archive")
+        revisions.append(db.queue_revision())
+        db.delete_operation(first)
+        revisions.append(db.queue_revision())
+        db.delete_operations([second])
+        revisions.append(db.queue_revision())
+        db.enqueue("create_folder", {"path": "docs"})
+        revisions.append(db.queue_revision())
+        db.reset_workspace()
+        revisions.append(db.queue_revision())
+        assert len(revisions) == len(set(revisions))
+        assert db.pending_count() == 0
+    finally:
+        db.close()

@@ -42,6 +42,7 @@ OP_DELETE_ITEM = "delete_item"
 
 SETTING_LOCAL_DIR = "local_dir"
 SETTING_BOOTSTRAPPED = "bootstrapped"
+SETTING_ONLINE_MODE = "online_mode"
 
 _TRANSIENT_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
 
@@ -49,6 +50,7 @@ _TRANSIENT_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
 @dataclass(frozen=True)
 class EngineStatus:
     online: bool | None = None
+    online_mode: bool = True
     ready: bool = False
     syncing: bool = False
     pending: int = 0
@@ -135,12 +137,16 @@ class SyncEngine:
             interval=config.connectivity_interval,
         )
         self._monitor.add_listener(self._on_connectivity_change)
+        self._listeners: list[Callable[[bool], None]] = []
 
         stored_dir = self.db.get_setting(SETTING_LOCAL_DIR)
         self._root: Path = Path(stored_dir).expanduser().resolve() if stored_dir else config.local_dir.expanduser().resolve()
+        self._online_mode = self.db.get_setting(SETTING_ONLINE_MODE, "1") != "0"
 
         self._lock = threading.RLock()
-        self._status = EngineStatus(local_dir=self._root)
+        self._status = EngineStatus(
+            local_dir=self._root, online_mode=self._online_mode
+        )
         self._online: bool | None = None
         self._client: DriveClient | None = None
         self._root_folder_id: str | None = None
@@ -148,6 +154,7 @@ class SyncEngine:
         self._rescan_requested = True
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
+        self._transfer_barrier = False
         self._worker = threading.Thread(target=self._run_worker, name="sync-worker", daemon=True)
         self._observer: Observer | None = None
         self._started = False
@@ -159,16 +166,80 @@ class SyncEngine:
     def local_dir(self) -> Path:
         return self._root
 
+    @property
+    def online_mode(self) -> bool:
+        with self._lock:
+            return self._online_mode
+
     def status(self) -> EngineStatus:
         with self._lock:
-            return replace(self._status, pending=self.db.pending_count(), local_dir=self._root)
+            effective_online = self._online if self._online_mode else False
+            return replace(
+                self._status,
+                online=effective_online,
+                online_mode=self._online_mode,
+                pending=self.db.pending_count(),
+                local_dir=self._root,
+            )
 
     def pending_operations(self) -> list[PendingOperation]:
         return self.db.pending_operations()
 
     def add_connectivity_listener(self, callback: Callable[[bool], None]) -> None:
-        """Register a callback invoked with ``True``/``False`` on connectivity changes."""
-        self._monitor.add_listener(callback)
+        """Register a callback invoked with ``True``/``False`` on effective connectivity changes."""
+        self._listeners.append(callback)
+
+    def set_online_mode(self, enabled: bool) -> None:
+        """Enable or disable network activity without stopping the app.
+
+        While disabled the engine performs no network requests. Local changes
+        keep being recorded in the persistent queue and are replayed as soon as
+        online mode is enabled again.
+        """
+        enabled = bool(enabled)
+        with self._lock:
+            if enabled == self._online_mode:
+                return
+            self._online_mode = enabled
+            self.db.set_setting(SETTING_ONLINE_MODE, "1" if enabled else "0")
+        if enabled:
+            self._set_status(
+                online=None,
+                online_mode=True,
+                message="Online mode enabled - checking connection...",
+            )
+            self._monitor.set_enabled(True)
+            self._rescan_requested = True
+            self._wake_event.set()
+        else:
+            self._monitor.set_enabled(False)
+            self._set_status(
+                online=False,
+                online_mode=False,
+                syncing=False,
+                message="Offline mode - local changes are queued",
+            )
+            self._wake_event.set()
+
+    @property
+    def transfer_barrier(self) -> bool:
+        with self._lock:
+            return self._transfer_barrier
+
+    def set_transfer_barrier(self, active: bool) -> None:
+        """Pause local sync work while queued cross-section transfers replay.
+
+        When local files are moved to Google Drive (or Drive items are moved
+        into the local folder) while offline, the transfer queue must finish
+        before the sync worker rescans the local tree; otherwise the same file
+        could be uploaded twice or a moved-out source could be re-queued.
+        """
+        active = bool(active)
+        with self._lock:
+            if active == self._transfer_barrier:
+                return
+            self._transfer_barrier = active
+        self._wake_event.set()
 
     def start(self) -> None:
         if self._started:
@@ -177,6 +248,8 @@ class SyncEngine:
         self._stop_event.clear()
         self._start_watcher()
         self._worker.start()
+        if not self._online_mode:
+            self._monitor.set_enabled(False)
         self._monitor.start()
         self._set_status(message="Starting...")
 
@@ -186,6 +259,8 @@ class SyncEngine:
         self._started = False
         self._stop_event.set()
         self._wake_event.set()
+        with self._lock:
+            self._transfer_barrier = False
         self._stop_watcher()
         self._monitor.stop()
         if self._worker.is_alive():
@@ -372,9 +447,16 @@ class SyncEngine:
     # --------------------------- connectivity ---------------------------
 
     def _on_connectivity_change(self, online: bool) -> None:
-        self._online = online
-        self._set_status(online=online)
-        if online:
+        with self._lock:
+            self._online = online
+            effective = online and self._online_mode
+        self._set_status(online=effective)
+        for listener in list(self._listeners):
+            try:
+                listener(effective)
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("Connectivity listener failed")
+        if effective:
             self._rescan_requested = True
             self._wake_event.set()
 
@@ -382,7 +464,10 @@ class SyncEngine:
 
     def _run_worker(self) -> None:
         while not self._stop_event.is_set():
-            if not self._online:
+            with self._lock:
+                blocked = self._transfer_barrier
+                online = self._online_mode and bool(self._online)
+            if blocked or not online:
                 self._wake_event.wait(timeout=0.5)
                 self._wake_event.clear()
                 continue

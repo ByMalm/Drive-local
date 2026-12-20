@@ -35,11 +35,13 @@ class ConnectivityMonitor:
         self._interval = interval
         self._listeners: list[Callable[[bool], None]] = []
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name="connectivity-monitor", daemon=True
         )
         self._lock = threading.Lock()
         self._online: bool | None = None
+        self._enabled = True
 
     @property
     def online(self) -> bool | None:
@@ -54,10 +56,31 @@ class ConnectivityMonitor:
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         self._thread.join(timeout=timeout)
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Pause or resume connectivity polling without stopping the thread.
+
+        While disabled the monitor reports ``False`` and performs no network
+        checks, so the application can run in a manual offline mode.
+        """
+        with self._lock:
+            self._enabled = enabled
+            was_online = self._online
+            if not enabled:
+                self._online = False
+        if not enabled:
+            if was_online is not False:
+                logger.info("Connectivity monitoring paused (offline mode)")
+                self._notify(False)
+        self._wake_event.set()
 
     def check_now(self) -> bool:
         """Run a connectivity check immediately and notify listeners if the state changed."""
+        with self._lock:
+            if not self._enabled:
+                return False
         try:
             online = bool(self._checker())
         except Exception:  # pragma: no cover - defensive
@@ -65,19 +88,28 @@ class ConnectivityMonitor:
             online = False
 
         with self._lock:
+            if not self._enabled:
+                return False
             changed = online != self._online
             self._online = online
 
         if changed:
             logger.info("Network status: %s", "online" if online else "offline")
-            for listener in list(self._listeners):
-                try:
-                    listener(online)
-                except Exception:  # pragma: no cover - defensive
-                    logger.exception("Connectivity listener failed")
+            self._notify(online)
         return online
+
+    def _notify(self, online: bool) -> None:
+        for listener in list(self._listeners):
+            try:
+                listener(online)
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("Connectivity listener failed")
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
-            self.check_now()
-            self._stop_event.wait(self._interval)
+            with self._lock:
+                enabled = self._enabled
+            if enabled:
+                self.check_now()
+            self._wake_event.wait(self._interval)
+            self._wake_event.clear()
