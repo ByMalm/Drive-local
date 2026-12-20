@@ -18,9 +18,16 @@ DEFAULT_FILENAME_TEMPLATE = "{index:02d}-Wallpaper{suffix}"
 DEFAULT_IGNORED_SUFFIXES = (".part", ".crdownload", ".tmp", ".swp", ".temp")
 DEFAULT_SCOPES = ("https://www.googleapis.com/auth/drive",)
 
-_PATH_FIELDS = {"local_dir", "credentials_file", "token_file", "state_file"}
-_INT_FIELDS = {"stable_checks", "max_retries"}
-_FLOAT_FIELDS = {"stable_interval", "stable_timeout", "retry_backoff"}
+_PATH_FIELDS = {"local_dir", "credentials_file", "token_file", "state_file", "database_file"}
+_INT_FIELDS = {"stable_checks", "max_retries", "connectivity_port", "max_operation_attempts"}
+_FLOAT_FIELDS = {
+    "stable_interval",
+    "stable_timeout",
+    "retry_backoff",
+    "connectivity_timeout",
+    "connectivity_interval",
+    "drive_monitor_interval",
+}
 _LIST_FIELDS = {"ignored_suffixes", "scopes"}
 
 
@@ -51,6 +58,7 @@ class Config:
     credentials_file: Path = field(default_factory=lambda: config_dir() / "credentials.json")
     token_file: Path = field(default_factory=lambda: config_dir() / "token.json")
     state_file: Path = field(default_factory=lambda: state_dir() / "state.json")
+    database_file: Path = field(default_factory=lambda: state_dir() / "sync.db")
     ignored_suffixes: tuple[str, ...] = DEFAULT_IGNORED_SUFFIXES
     stable_checks: int = 2
     stable_interval: float = 1.0
@@ -58,6 +66,12 @@ class Config:
     max_retries: int = 3
     retry_backoff: float = 2.0
     scopes: tuple[str, ...] = DEFAULT_SCOPES
+    connectivity_host: str = "drive.googleapis.com"
+    connectivity_port: int = 443
+    connectivity_timeout: float = 1.0
+    connectivity_interval: float = 1.5
+    max_operation_attempts: int = 5
+    drive_monitor_interval: float = 30.0
 
 
 def _coerce(name: str, value: Any) -> Any:
@@ -95,6 +109,16 @@ def _validate(config: Config) -> None:
         raise ConfigError("retry_backoff must be at least 1")
     if not config.scopes:
         raise ConfigError("scopes must not be empty")
+    if config.connectivity_timeout <= 0:
+        raise ConfigError("connectivity_timeout must be positive")
+    if config.connectivity_interval <= 0:
+        raise ConfigError("connectivity_interval must be positive")
+    if not (1 <= config.connectivity_port <= 65535):
+        raise ConfigError("connectivity_port must be between 1 and 65535")
+    if config.max_operation_attempts < 1:
+        raise ConfigError("max_operation_attempts must be at least 1")
+    if config.drive_monitor_interval <= 0:
+        raise ConfigError("drive_monitor_interval must be positive")
 
 
 def load_config(

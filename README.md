@@ -10,13 +10,37 @@ twice, even if it was renamed.
 
 ## Features
 
+- **Desktop GUI (tray + window)** – `wallpapers-tray` opens a PySide6 window with
+  the local sync tree, a pending-operations panel and a system tray icon.
+- **Full Google Drive monitoring (metadata only)** – at startup, on reconnect,
+  when opening the window and periodically while running, the app scans the
+  entire Google Drive (all folders, files and Google Docs/Sheets/Slides) and
+  keeps the metadata in SQLite. The **Google Drive** tab lets you browse every
+  folder and file, filter by name/type and open items in the browser without
+  downloading anything to disk. The cached snapshot remains available offline
+  with its last-sync timestamp.
+- **Multi-selection and context menu** – both trees support multi-selection
+  (Ctrl/Shift-click). Right-clicking any file or folder opens a file-manager
+  context menu with **Move to...**, **Cut**, **Copy**, **Paste**, **Rename** and
+  **Delete** as appropriate; right-clicking empty space offers **Paste**.
+- **Drag and drop** – drag one or more selected files/folders onto a folder in
+  the main view to move them without dialogs; the drop target is highlighted
+  while hovering. You can also drop on empty space to move to the root, or use
+  the always-visible **Places** sidebar for cross-section transfers.
+- **Offline-first queue** – every local change (new folder, new/edited file,
+  rename, move, delete) is stored in a persistent SQLite queue. If Google Drive
+  is unreachable, operations stay queued and are replayed automatically as soon
+  as connectivity returns.
+- **Bidirectional mapping** – local folders and files are mirrored in the
+  configured Drive folder; local deletes move the matching Drive items to the
+  Drive trash.
 - **Initial sync** – uploads files that already exist in the local folder on startup.
 - **Live watching** – waits for new files (created or moved/renamed into the folder) and uploads them automatically.
-- **Sequential naming** – configurable template (default `{index:02d}-Wallpaper{suffix}`) continuing the Drive numbering.
+- **Sequential naming** – configurable template (default `{index:02d}-Wallpaper{suffix}`) continuing the Drive numbering (CLI workflow).
 - **Duplicate detection** – compares file content by MD5 checksum; duplicates are skipped.
 - **Safe uploads** – waits until a file stops growing before uploading, uses resumable uploads and retries with exponential backoff.
 - **Configurable** – defaults work out of the box; override via TOML config file, environment variables or CLI flags.
-- **Tested core** – naming, config, state, stability checks, folder resolution and upload logic are covered by unit tests.
+- **Tested core** – naming, config, state, stability checks, folder resolution, drive mapping, offline queue and GUI smoke tests are covered by pytest.
 
 ## Requirements
 
@@ -57,11 +81,78 @@ On the first run the app opens your browser to authorize access and stores the
 token in `~/.config/wallpapers-drive/token.json` (permissions `0600`).
 Subsequent runs refresh the token automatically.
 
-> **Security:** `credentials.json`, `token.json` and `state.json` contain
-> sensitive data. They live outside the repository and are listed in
+> **Security:** `credentials.json`, `token.json`, `state.json` and `sync.db`
+> contain sensitive data. They live outside the repository and are listed in
 > `.gitignore`. Never commit them.
 
 ## Usage
+
+### Graphical app (tray + window)
+
+```bash
+wallpapers-tray
+```
+
+Use **Select folder...** to choose the local folder to mirror. The tree shows
+the local folder; use the toolbar buttons to create folders (created locally and
+in Google Drive), create files, rename, move and delete items. Both trees allow
+**multi-selection** (Ctrl/Shift-click): **Delete**, **Move** and drag-and-drop
+act on every selected item, while **Rename** applies only when exactly one item
+is selected. The right panel lists pending operations (offline queue), and the
+status bar shows connectivity and pending count. Closing the window keeps the
+app in the system tray; choose **Quit** from the tray menu to exit.
+
+In Local sync, clicking **Move to...** on selected files or folders sends them
+directly to the root of Google Drive (**My Drive**) with a single click, without
+destination dialogs. Previously synced items are updated/moved in Drive instead
+of being duplicated. The local copy is always kept and its sync mapping is
+updated so no duplicate is uploaded.
+
+Both main trees support **drag and drop** the way a file manager does: select
+one or more files/folders and drag them onto a folder to move them directly,
+with no destination dialog or path list. The folder under the cursor is
+highlighted while dragging. Dropping on empty space moves the items to the root
+of that tree (the local sync folder or My Drive). Dragging a local item onto a
+Drive folder sends it to Drive (recursively for folders, keeping the local
+copy), and dragging Drive items onto a local folder downloads/copies them
+(recursively; Google Docs/Sheets/Slides/Drawings are exported to Office/PNG
+formats). While dragging, hovering over the **Local sync** or **Google Drive**
+tab switches to that section so you can drop directly on any folder in either
+direction (local → Drive and Drive → local). Dropping directly on a tab or on
+the always-visible **Places** sidebar (**Local sync** / **Google Drive**) sends
+the dragged items to that section's root. Hovering over **Local sync** or
+**Google Drive** in Places while dragging unfolds **only its main (direct
+child) folders** right inside Places; nested subfolders stay hidden so the
+list remains compact. You can then drop onto one of those main folders to use
+it as the exact destination in either direction, without opening the section.
+
+Right-click a selected file or folder in either tab for a standard context menu:
+**Move to...**, **Cut**, **Copy**, **Paste** (on folders or empty space),
+**Rename** (only with a single item selected) and **Delete**. **Move to...**
+moves the selection to the destination root in one click without listing folder
+paths (Drive root for local items; My Drive root for Drive items). For any
+other folder destination, drag the selection onto that folder. Cut/Copy uses an
+internal clipboard that works within a section and across sections: pasting a
+cut local item into Google Drive moves it out of the local folder, pasting a cut
+Drive item into a local folder downloads and trashes the Drive copy, and
+copying between local and Drive keeps the original. Local copy operations create
+unique names such as `photo (2).png`; Drive folder copies are recursive.
+
+The **Google Drive** tab shows the latest cached inventory of the whole Drive
+(folders, files, Google Docs/Sheets/Slides, sizes, modification dates). Files are
+only listed by metadata and are never downloaded. Double-clicking an item opens
+it in the browser via its Drive link. If there is no internet, the last saved
+snapshot is shown with its timestamp and refreshed automatically when the
+connection returns.
+
+The Google Drive tab also has its own **New folder / New file / Rename / Delete /
+Move to...** toolbar. These actions operate directly on Google Drive through the
+API (creating empty files/folders, renaming, moving to My Drive root, and moving
+items to the Drive trash) without downloading anything; **Move to...** never
+opens a folder-path list, and dragging onto a folder picks that folder as the
+destination. An internet connection is required for those remote actions.
+
+### Command line
 
 ```bash
 wallpapers-sync              # sync existing files, then watch for new ones
@@ -113,6 +204,11 @@ Key options (see `config.example.toml` for the full list):
 | `credentials_file` | `~/.config/wallpapers-drive/credentials.json` | OAuth client secret |
 | `token_file` | `~/.config/wallpapers-drive/token.json` | Saved OAuth token |
 | `state_file` | `~/.local/state/wallpapers-drive/state.json` | Cached Drive folder ID |
+| `database_file` | `~/.local/state/wallpapers-drive/sync.db` | Offline operation queue and Drive item mappings (GUI) |
+| `connectivity_host` / `connectivity_port` | `drive.googleapis.com` / `443` | Endpoint probed to detect online/offline transitions |
+| `connectivity_timeout` / `connectivity_interval` | `1.0` / `1.5` | Probe timeout and polling interval in seconds |
+| `max_operation_attempts` | `5` | Attempts before dropping an operation with a permanent error |
+| `drive_monitor_interval` | `30.0` | Seconds between incremental full-Drive metadata refreshes while running |
 
 Default paths follow the XDG base directory specification
 (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`).
@@ -141,7 +237,15 @@ Default paths follow the XDG base directory specification
 │   ├── cli.py                  # Argument parsing and entry point
 │   ├── config.py               # Config dataclass + TOML/env/CLI loading
 │   ├── auth.py                 # OAuth token loading, refresh, browser flow
-│   ├── drive.py                # Drive API wrapper and folder resolution
+│   ├── drive.py                # Drive API wrapper (list/create/move/trash/upload)
+│   ├── database.py             # SQLite offline queue and Drive item mappings
+│   ├── connectivity.py         # Online/offline connectivity monitor
+│   ├── drive_monitor.py        # Full Drive metadata inventory + changes cache
+│   ├── drive_actions.py        # Direct remote CRUD and recursive transfers
+│   ├── clipboard.py            # Cut/copy clipboard state for the GUI
+│   ├── dnd.py                  # Drag-and-drop trees, places sidebar and MIME payloads
+│   ├── sync_engine.py          # Offline-first sync engine (watcher + queue worker)
+│   ├── gui.py                  # PySide6 tray icon + main window
 │   ├── uploader.py             # Remote index, numbered uploads, dedupe, retries
 │   ├── watcher.py              # Watchdog event handler and upload worker
 │   ├── stability.py            # Wait until a file stops growing
@@ -156,7 +260,9 @@ Default paths follow the XDG base directory specification
 Design notes:
 
 - Each module has a single responsibility; the Drive API surface is wrapped by
-  `DriveClient`, and `SyncService` composes the pieces.
+  `DriveClient`, `SyncService` composes the numbered-upload CLI workflow, and
+  `SyncEngine` drives the offline-first GUI mirror using `SyncDatabase` and
+  `ConnectivityMonitor`.
 - `NamingScheme`, `RemoteIndex`, `DriveUploader`, `Config` and the stability
   check are independent and reusable in other scripts or tests.
 - All external side effects (time/sleep, Drive API, filesystem watching) are

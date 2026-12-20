@@ -38,3 +38,20 @@ retry_backoff = 2.0
 # Google API OAuth scopes. Full Drive access is required to use folders that
 # were created manually in the Drive web interface.
 scopes = ["https://www.googleapis.com/auth/drive"]
+
+# SQLite database for the offline operation queue and Drive item mappings
+# (used by the graphical application).
+database_file = "~/.local/state/wallpapers-drive/sync.db"
+
+# Connectivity checks used to flush queued operations quickly on reconnect.
+connectivity_host = "drive.googleapis.com"
+connectivity_port = 443
+connectivity_timeout = 1.0
+connectivity_interval = 1.5
+
+# Maximum failed attempts before dropping an operation with a permanent error.
+max_operation_attempts = 5
+
+# How often (seconds) the full-Drive metadata inventory is refreshed while the
+# application is running. It is always refreshed on startup and on reconnect.
+drive_monitor_interval = 30.0

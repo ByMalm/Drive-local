@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 
 from google.auth.transport.requests import Request
@@ -15,10 +16,16 @@ from .config import Config
 from .errors import AuthenticationError
 
 logger = logging.getLogger(__name__)
+_AUTH_LOCK = threading.Lock()
 
 
 def load_credentials(config: Config) -> Credentials:
     """Return valid Google credentials, authorizing in the browser if needed."""
+    with _AUTH_LOCK:
+        return _load_credentials_unlocked(config)
+
+
+def _load_credentials_unlocked(config: Config) -> Credentials:
     credentials: Credentials | None = None
 
     if config.token_file.exists():

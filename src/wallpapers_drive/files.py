@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from pathlib import Path
 from typing import Iterable
 
@@ -33,3 +34,31 @@ def iter_local_files(directory: Path, ignored_suffixes: Iterable[str]) -> list[P
         and path.suffix.lower() not in suffixes
     ]
     return sorted(files)
+
+
+def unique_path(path: Path) -> Path:
+    """Return ``path`` or the first free numbered sibling (``name (2).ext``)."""
+    candidate = Path(path)
+    if not candidate.exists():
+        return candidate
+    suffix = candidate.suffix
+    stem = candidate.name[: -len(suffix)] if suffix else candidate.name
+    counter = 2
+    while True:
+        numbered = candidate.with_name(f"{stem} ({counter}){suffix}")
+        if not numbered.exists():
+            return numbered
+        counter += 1
+
+
+def copy_local_entry(source: Path, destination_dir: Path) -> Path:
+    """Copy a local file or folder into ``destination_dir`` with a unique name."""
+    source = Path(source)
+    target = unique_path(Path(destination_dir) / source.name)
+    if source.is_dir():
+        shutil.copytree(source, target)
+    elif source.is_file():
+        shutil.copy2(source, target)
+    else:
+        raise FileNotFoundError(f"Local path not found: {source}")
+    return target

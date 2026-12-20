@@ -61,3 +61,36 @@ def test_creates_folder_when_not_found(tmp_path: Path):
 
     assert resolve_target_folder(client, "wallpapers", state) == "created-id"
     assert state.get_folder_id() == "created-id"
+
+
+def test_drive_client_copy_file_builds_metadata():
+    from wallpapers_drive.drive import DriveClient
+
+    calls: list[dict] = []
+
+    class FakeCopyRequest:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def execute(self):
+            calls.append(self.kwargs)
+            return {"id": "copy-id", "name": "copy.png", "mimeType": "image/png"}
+
+    class FakeFiles:
+        def copy(self, **kwargs):
+            return FakeCopyRequest(**kwargs)
+
+    class FakeService:
+        def files(self):
+            return FakeFiles()
+
+    client = DriveClient(FakeService())
+    result = client.copy_file("file-1", "copy.png", "folder-1")
+    assert result["id"] == "copy-id"
+    assert calls == [
+        {
+            "fileId": "file-1",
+            "body": {"name": "copy.png", "parents": ["folder-1"]},
+            "fields": "id,name,mimeType",
+        }
+    ]

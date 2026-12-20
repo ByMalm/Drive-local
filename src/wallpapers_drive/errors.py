@@ -11,3 +11,7 @@ class ConfigError(WallpapersDriveError):
 
 class AuthenticationError(WallpapersDriveError):
     """Raised when Google Drive authentication cannot be completed."""
+
+
+class NetworkUnavailableError(WallpapersDriveError):
+    """Raised when Google Drive cannot be reached due to a network problem."""

@@ -27,3 +27,34 @@ def test_iter_local_files_sorts_and_filters(tmp_path: Path):
     result = iter_local_files(tmp_path, [".part"])
 
     assert [path.name for path in result] == ["a.jpg", "b.png"]
+
+
+def test_unique_path_and_copy_local_entry(tmp_path: Path):
+    from wallpapers_drive.files import copy_local_entry, unique_path
+
+    source = tmp_path / "photo.png"
+    source.write_bytes(b"one")
+    destination = tmp_path / "Album"
+    destination.mkdir()
+
+    first = copy_local_entry(source, destination)
+    assert first == destination / "photo.png"
+    assert first.read_bytes() == b"one"
+    assert source.read_bytes() == b"one"
+
+    second = copy_local_entry(source, destination)
+    assert second == destination / "photo (2).png"
+    assert second.read_bytes() == b"one"
+    assert unique_path(destination / "photo.png") == destination / "photo (3).png"
+
+    folder = tmp_path / "Folder"
+    folder.mkdir()
+    (folder / "child.txt").write_text("child")
+    copied_folder = copy_local_entry(folder, destination)
+    assert copied_folder == destination / "Folder"
+    assert (copied_folder / "child.txt").read_text() == "child"
+    assert (folder / "child.txt").read_text() == "child"
+
+    copied_again = copy_local_entry(folder, destination)
+    assert copied_again == destination / "Folder (2)"
+    assert (copied_again / "child.txt").read_text() == "child"

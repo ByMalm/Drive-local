@@ -13,6 +13,7 @@ dependencies = [
     "google-auth>=2.63",
     "google-auth-oauthlib>=1.6",
     "watchdog>=7.1",
+    "PySide6>=6.7",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +23,7 @@ dev = [
 
 [project.scripts]
 wallpapers-sync = "wallpapers_drive.cli:main"
+wallpapers-tray = "wallpapers_drive.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
